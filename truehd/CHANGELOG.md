@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **BREAKING**: `DecodedAccessUnit::gap_before` gives the samples the stream's timeline is missing ahead of an access unit whose restart header dates it a short way (at most 75 ms) past the end of the previous one, as a remux leaves where it dropped an access unit at a seamless branch. A player that writes that much silence stays on the stream's timeline. It is 0 where the stream starts over, at the first access unit or one with `has_invalid_branch` or `substream_info_changed`. `DecoderState::gap_before` holds it while the access unit decodes. A `DecodedAccessUnit` built from its fields needs the new field
+- `Parser::parse_into` parses into an `AccessUnit` the caller keeps instead of building one for every frame, and reuses its blocks and their sample rows. A caller that holds one for the stream parses without allocating once the stream is under way, and decodes in 4 to 8% less time
+- `Decoder::decode_presentation_into` decodes into a `DecodedAccessUnit` the caller keeps, which `Default` now gives, instead of building one for every access unit: it writes every field as `decode_presentation` returns it and reuses the vectors. A caller that holds one for the stream decodes about 5% faster
+
+### Changed
+- **BREAKING**: `DecoderSubstreamState` no longer has the `bypassed_lsb`, `block_data` and `block_rows` fields, since the decoder now reads a block's samples from the `Block` itself. `Decoder::decode_presentation` builds its result directly instead of cloning it out of a boxed array of every presentation. Decoding takes about a fifth less time
+- **BREAKING**: `BsIoSliceReader` is now `SliceBitReader`, a reader over the slice itself, and its `get_n` and `get_s` take the `UnsignedBits` and `SignedBits` traits instead of `bitstream_io`'s; `diagnostic::bit_position` takes a `BsIoSliceReader`. Decoding takes about 40% less time. `BitstreamIoReader` is unchanged
+- Decoding applies each lossless matrix to a whole block at a time, with only the coefficients that are not zero, and takes about a quarter less time
+- Parsing builds a block and its header where they live instead of copying them there, and decoding takes 2 to 5% less time
+- Parsing reads a block's samples through a word it carries from one sample to the next, and decoding takes 11 to 17% less time
+- **BREAKING**: `DecoderState` has a private field, for the working states of the prediction filters, and can no longer be built from its fields. On x86-64 processors with AVX2 the filters of four channels run side by side, and decoding takes 4 to 16% less time
+- **BREAKING**: `Block::bypassed_lsb` holds `u8` rows instead of `i32` ones, as the bits a matrix bypasses fit one. Index it as before
+- Decoding no longer interpolates a lossless matrix whose coefficients hold still over the access unit, as most of those of an object substream do, and the presentation that has one takes 5 to 12% less time
+- Parsing settles once per block which matrices of a substream with bypass counts bypass any bits, as it did for one with bypass flags, and the presentation that has an object substream takes 3 to 5% less time
+- `Extractor` copies an access unit once into the `Frame` it returns, instead of into a 64 KiB vector first and from there into the frame
+- On x86-64 processors with AVX2, a lossless matrix of five coefficients or more is applied eight channels to a multiplication. Decoding takes 1 to 5% less time, and 3 to 12% less for the presentation that has an object substream
+- Where the prediction filters run one channel at a time, which is on every processor but an x86-64 one with AVX2, each runs with the coefficients it has instead of twelve. Decoding takes 4 to 12% less time there
+- On x86-64 processors with AVX-512, the prediction filters of eight channels run side by side, with a shorter wait from one sample to the next. Decoding takes 3 to 11% less time there, most for a stream whose substreams carry six or eight channels. The crate now requires Rust 1.89
+
 ## [0.8.1] - 2026-12-03
 
 ### Changed

@@ -20,7 +20,9 @@ use crate::process::parse::{ParserRestartState, ParserState};
 use crate::structs::channel::ChannelParams;
 use crate::structs::matrix::Matrixing;
 use crate::structs::restart_header::{Guards, GuardsField, RestartHeader};
-use crate::utils::bitstream_io::{BsIoSliceReader, HUFFMAN_DEEPEST_CODE};
+use crate::utils::bitstream_io::{
+    BsIoSliceReader, HUFFMAN_DEEPEST_CODE, HuffmanTable, huffman_table_of,
+};
 use crate::utils::errors::BlockError;
 use crate::utils::perf::Timer;
 
@@ -47,20 +49,67 @@ pub struct Block {
     pub restart_header: Option<RestartHeader>,
     pub block_header: Option<BlockHeader>,
     pub block_data_bits: Option<u16>,
-    /// One row per sample of the block (`block_size` rows).
-    pub bypassed_lsb: Vec<[i32; 16]>,
-    /// One row per sample of the block (`block_size` rows).
+    /// The bits each primitive matrix bypasses, one row per sample of the block.
+    pub bypassed_lsb: Vec<[u8; 16]>,
+    /// The residual of each channel, one row per sample of the block.
     pub block_data: Vec<[i32; 16]>,
     pub block_header_crc: u8,
 }
 
+/// How a channel's samples are read through a block: the constants of the
+/// arithmetic, and whether the parameters allow reading a sample in one go.
+#[derive(Clone, Copy, Default)]
+struct SampleRead {
+    /// Whether the fields below hold. Parameters out of their ranges are left to
+    /// the reads that report them.
+    plain: bool,
+    table: Option<&'static HuffmanTable>,
+    lsbs_bits: u32,
+    /// The channel's offset, less what centres the code and the bits after it.
+    bias: i32,
+    quantiser_step_size: u32,
+}
+
+impl SampleRead {
+    fn new(huff_type: usize, huff_lsbs: u32, huff_offset: i32, quantiser_step_size: u32) -> Self {
+        // No more bits after the code than a window gives up at once along with
+        // the longest code, which also keeps the arithmetic from overflowing.
+        if quantiser_step_size > huff_lsbs || huff_lsbs - quantiser_step_size > 22 || huff_type > 3
+        {
+            return Self::default();
+        }
+
+        let lsbs_bits = huff_lsbs - quantiser_step_size;
+        let centre = if huff_type != 0 {
+            let shift = lsbs_bits as i32 + (2 - huff_type as i32);
+
+            if shift < 0 { 0 } else { 1 << shift }
+        } else if lsbs_bits > 0 {
+            1 << (lsbs_bits - 1)
+        } else {
+            0
+        };
+
+        Self {
+            plain: true,
+            table: huffman_table_of(huff_type),
+            lsbs_bits,
+            bias: huff_offset.wrapping_sub(centre),
+            quantiser_step_size,
+        }
+    }
+}
+
 impl BlockHeader {
-    fn read(state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<Self> {
+    /// Read a block header into `self`, which must be freshly defaulted. In place
+    /// because a header is 5 KiB of mostly absent updates, which returning it
+    /// would copy twice on the way to its block.
+    fn read_into(&mut self, state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<()> {
         let samples_per_au = state.samples_per_au;
         let restart = &mut state.substream_state_mut()?.restart;
         let max_shift = restart.max_shift;
 
-        let mut bh = BlockHeader::default();
+        let bh = self;
 
         if restart.guards.need_change(GuardsField::Guards) {
             // new_guards
@@ -143,7 +192,7 @@ impl BlockHeader {
             }
         }
 
-        Ok(bh)
+        Ok(())
     }
 
     pub fn update_decoder_state(&self, state: &mut DecoderState) -> Result<()> {
@@ -181,8 +230,29 @@ impl BlockHeader {
 
 impl Block {
     pub fn read(state: &mut ParserState, reader: &mut BsIoSliceReader) -> Result<Self> {
-        let header_setup = Timer::start();
         let mut b = Block::default();
+        b.read_into(state, reader)?;
+        Ok(b)
+    }
+
+    /// As [`Default`] gives it, but for its sample rows, which
+    /// [`read_into`](Self::read_into) sizes and clears when it comes to them.
+    pub(crate) fn reset(&mut self) {
+        self.restart_header = None;
+        self.block_header = None;
+        self.block_data_bits = None;
+        self.block_header_crc = 0;
+    }
+
+    /// [`Block::read`] into a block that is already where it will live. `self` must be
+    /// freshly defaulted or [`reset`](Self::reset).
+    pub(crate) fn read_into(
+        &mut self,
+        state: &mut ParserState,
+        reader: &mut BsIoSliceReader,
+    ) -> Result<()> {
+        let header_setup = Timer::start();
+        let b = self;
 
         // block_header_exists
         if reader.get()? {
@@ -191,7 +261,9 @@ impl Block {
                 b.restart_header = Some(RestartHeader::read(state, reader)?);
             }
 
-            b.block_header = Some(BlockHeader::read(state, reader)?);
+            b.block_header
+                .insert(BlockHeader::default())
+                .read_into(state, reader)?;
         }
 
         b.block_data_bits = if state.substream_state()?.restart.error_protect {
@@ -380,51 +452,123 @@ impl Block {
             }
         }
 
+        // Over the rows of the block read here before, where there was one.
+        b.bypassed_lsb.clear();
+        b.bypassed_lsb.resize(block_size, [0; 16]);
+        b.block_data.clear();
+        b.block_data.resize(block_size, [0; 16]);
+
         header_setup.record(&mut state.perf.block_header_setup);
 
-        // Sized to the block rather than to the 160-sample maximum: a block is usually 40
-        // samples, and the arrays are copied into the decoder for every block of every
-        // substream.
-        b.bypassed_lsb = vec![[0; 16]; block_size];
-        b.block_data = vec![[0; 16]; block_size];
+        // What a sample of each channel takes to read, settled once for the block.
+        let mut sample_reads = [SampleRead::default(); 16];
+        for chi in min_chan..max_chan + 1 {
+            sample_reads[chi & 15] = SampleRead::new(
+                huff_type[chi],
+                huff_lsbs[chi],
+                huff_offset[chi],
+                quantiser_step_size[chi],
+            );
+        }
+
+        // The matrices that bypass bits, and how many: the count each states in
+        // a substream that has counts, one bit where it has a flag.
+        let mut bypassing = [(0usize, 0u32); 16];
+        let mut bypassing_len = 0;
+        for pmi in 0..primitive_matrices.min(16) {
+            let bits = if restart_sync_word == 0x31EC {
+                lsb_bypass_bit_count[pmi] as u32
+            } else {
+                lsb_bypass_used[pmi] as u32
+            };
+
+            if bits != 0 {
+                bypassing[bypassing_len] = (pmi, bits);
+                bypassing_len += 1;
+            }
+        }
+        let bypassing = &bypassing[..bypassing_len];
+        let checked = restart_sync_word != 0x31EC;
+
+        let mut window = reader.window();
 
         for blki in 0..block_size {
             // bypassed_lsb
             let bypassed_lsb = Timer::start();
-            let bypassed_lsb_start_pos = reader.position()?;
+            let bypassed_lsb_row = &mut b.bypassed_lsb[blki];
+            let mut bypassed_lsb_bits = 0;
 
             if restart_sync_word == 0x31EC {
-                for pmi in 0..primitive_matrices {
-                    let lsb_bypass_bit_count = lsb_bypass_bit_count[pmi];
-
-                    b.bypassed_lsb[blki][pmi] = if lsb_bypass_bit_count != 0 {
-                        reader.get_n::<u8>(lsb_bypass_bit_count as u32)?
+                for &(pmi, count) in bypassing {
+                    bypassed_lsb_row[pmi] = if count <= 8
+                        && let Some(bits) = window.take(count)
+                    {
+                        bits as u8
                     } else {
-                        0
-                    } as i32;
+                        reader.resume(&window);
+                        let bits = reader.get_n::<u8>(count)?;
+                        window = reader.window();
+                        bits
+                    };
+                    bypassed_lsb_bits += count as u64;
                 }
             } else {
-                for pmi in 0..primitive_matrices {
-                    let lsb_bypass_used = lsb_bypass_used[pmi];
-
-                    b.bypassed_lsb[blki][pmi] = if lsb_bypass_used {
-                        reader.get_n::<u8>(1)?
-                    } else {
-                        0
-                    } as i32;
+                // All of them out of one look at the stream.
+                if let Some(bits) = window.take(bypassing.len() as u32) {
+                    for (read, &(pmi, _)) in bypassing.iter().enumerate() {
+                        bypassed_lsb_row[pmi] = ((bits >> (bypassing.len() - 1 - read)) & 1) as u8;
+                    }
+                } else {
+                    reader.resume(&window);
+                    for &(pmi, _) in bypassing {
+                        bypassed_lsb_row[pmi] = reader.get_n::<u8>(1)?;
+                    }
+                    window = reader.window();
                 }
+                bypassed_lsb_bits += bypassing.len() as u64;
             }
 
-            let bypassed_lsb_bits = reader.position()? - bypassed_lsb_start_pos;
             bypassed_lsb.record(&mut state.perf.block_bypassed_lsb);
             let block_data = &mut b.block_data[blki];
 
-            let mut channel_data = [0i32; 16];
-            let mut position_checks_needed = false;
-
             let huffman = Timer::start();
             // huff decode
-            for chi in min_chan..=max_chan {
+            for chi in min_chan..max_chan + 1 {
+                let read = &sample_reads[chi & 15];
+
+                // The code and the bits after it, out of one look at the stream.
+                // A sample that anything is to be said about is left to the reads
+                // below, which say it.
+                if read.plain
+                    && let Some(loaded) = window.load()
+                {
+                    let word = window.bits();
+                    let (code, code_len) = match read.table {
+                        Some(table) => {
+                            let (code, len) = table[(word >> 55) as usize];
+                            (code as i32, len as u32)
+                        }
+                        None => (0, 0),
+                    };
+                    let size = code_len + read.lsbs_bits;
+                    let lsbs = ((word << code_len) >> 32 >> (32 - read.lsbs_bits)) as i32;
+                    let audio_data =
+                        (lsbs + (code << read.lsbs_bits) + read.bias) << read.quantiser_step_size;
+
+                    if code != HUFFMAN_DEEPEST_CODE
+                        && (!checked
+                            || ((-(1 << 23)..1 << 23).contains(&audio_data)
+                                && size <= 29
+                                && (chi != min_chan || size as u64 + bypassed_lsb_bits <= 32)))
+                    {
+                        window.consume(loaded, size);
+                        block_data[chi] = audio_data;
+                        continue;
+                    }
+                }
+
+                reader.resume(&window);
+
                 let huff_offset = huff_offset[chi];
                 let huff_type = huff_type[chi];
                 let huff_lsbs = huff_lsbs[chi];
@@ -434,12 +578,7 @@ impl Block {
                 }
 
                 let lsbs_bits = huff_lsbs - quantiser_step_size;
-                let huff_start_pos = if restart_sync_word != 0x31EC {
-                    position_checks_needed = true;
-                    reader.position()?
-                } else {
-                    0
-                };
+                let huff_start_pos = reader.position()?;
 
                 let mut audio_data = if huff_type != 0 {
                     let huff_code = reader.get_huffman(huff_type)?;
@@ -483,7 +622,7 @@ impl Block {
                 audio_data += huff_offset;
                 audio_data <<= quantiser_step_size;
 
-                if position_checks_needed {
+                if checked {
                     let huff_size = reader.position()? - huff_start_pos;
 
                     if audio_data >= 1 << 23 {
@@ -505,14 +644,14 @@ impl Block {
                     }
                 }
 
-                channel_data[chi] = audio_data;
+                block_data[chi] = audio_data;
+                window = reader.window();
             }
-
-            block_data[min_chan..(max_chan + 1)]
-                .copy_from_slice(&channel_data[min_chan..(max_chan + 1)]);
 
             huffman.record(&mut state.perf.block_huffman_decode);
         }
+
+        reader.resume(&window);
 
         if let Some(block_data_bits) = b.block_data_bits {
             let actual_block_data_bits = reader.position()? - block_data_start_pos;
@@ -535,7 +674,7 @@ impl Block {
 
         checks.record(&mut state.perf.block_checks);
 
-        Ok(b)
+        Ok(())
     }
 
     pub fn update_decoder_state(&self, state: &mut DecoderState) -> Result<()> {
@@ -552,17 +691,7 @@ impl Block {
             block_header.update_decoder_state(state)?;
         }
 
-        let ss_state = state.substream_state_mut()?;
-        let rows = self.block_data.len();
-        ss_state.bypassed_lsb[..rows].copy_from_slice(&self.bypassed_lsb);
-        ss_state.block_data[..rows].copy_from_slice(&self.block_data);
-        // Rows past this block keep what a full 160-row copy of a zero-padded block left there.
-        if ss_state.block_rows > rows {
-            ss_state.bypassed_lsb[rows..ss_state.block_rows].fill([0; 16]);
-            ss_state.block_data[rows..ss_state.block_rows].fill([0; 16]);
-        }
-        ss_state.block_rows = rows;
-
+        // The samples stay in the block: the decoder reads them from it.
         Ok(())
     }
 }
